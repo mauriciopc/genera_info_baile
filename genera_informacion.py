@@ -3,6 +3,7 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException
 from webdriver_manager.chrome import ChromeDriverManager
 from botocore.exceptions import NoCredentialsError
 from botocore.config import Config
@@ -47,28 +48,96 @@ def inicializa_driver():
     else:
         driver = webdriver.Chrome(options=options)
 
+    # Evita que una página que no responde deje colgado el script
+    driver.set_page_load_timeout(60)
+
     return driver
+
+# Segundos máximos de espera; si el contenido carga antes, se continúa de inmediato
+ESPERA_MAXIMA = 15
+
+class PaginaNoAccesible(Exception):
+    """Facebook no mostró los eventos (login, contenido privado, otro idioma...)"""
+
+def pide_login(driver):
+    # Las páginas públicas también incluyen un formulario de login, por eso
+    # solo cuenta como bloqueo cuando Facebook redirige a otra dirección
+    return re.search(r"facebook\.com/(login|checkpoint)", driver.current_url) is not None
+
+def existe_pestana(driver, texto):
+    return bool(driver.find_elements(By.XPATH, f"//a[.//span[text()='{texto}']]"))
+
+def estado_pagina(driver):
+    """Regresa el estado de la página de eventos, o False si aún no carga"""
+    if pide_login(driver):
+        return "login"
+    if existe_pestana(driver, "Próximos"):
+        return "con_eventos"
+    if existe_pestana(driver, "Pasados"):
+        return "sin_eventos"
+    if existe_pestana(driver, "Upcoming") or existe_pestana(driver, "Past"):
+        return "otro_idioma"
+    if driver.find_elements(By.XPATH, "//*[contains(text(), 'Este contenido no está disponible')]"):
+        return "no_disponible"
+    return False
+
+def espera_estado(driver):
+    try:
+        estado = WebDriverWait(driver, ESPERA_MAXIMA).until(estado_pagina)
+        if estado == "sin_eventos":
+            # Se confirma, por si la pestaña "Próximos" tarda un poco más
+            time.sleep(1)
+            estado = estado_pagina(driver) or estado
+        return estado
+    except TimeoutException:
+        return "desconocido"
+
+def espera_enlaces(driver, xpath):
+    """Espera a que haya enlaces y a que su cantidad deje de cambiar"""
+    anterior = -1
+    limite = time.time() + ESPERA_MAXIMA
+    while time.time() < limite:
+        cantidad = len(driver.find_elements(By.XPATH, xpath))
+        if cantidad and cantidad == anterior:
+            break
+        anterior = cantidad
+        time.sleep(1)
+    return driver.find_elements(By.XPATH, xpath)
+
+def espera_evento(driver):
+    """Espera a que carguen la fecha y la imagen del evento"""
+    try:
+        WebDriverWait(driver, ESPERA_MAXIMA).until(lambda d: pide_login(d) or (
+            d.find_elements(By.XPATH, '//span[contains(text(), " a ")]')
+            and d.find_elements(By.XPATH, '//img[@data-imgperflogname="profileCoverPhoto"]')))
+    except TimeoutException:
+        # Se continúa: los datos que falten se manejan al leerlos
+        pass
+
+    if pide_login(driver):
+        raise PaginaNoAccesible("Facebook pidió iniciar sesión")
 
 def obtiene_informacion(driver,infoUrl):
 
     url = infoUrl["url"]
     driver.get(url)
 
-    #Se coloca sleep para esperar a que cargue la pagina
-    time.sleep(10)
-
     #Se valida que existen eventos proximos para la pagina
-    # if(PROD):
-    #     validaEventos = driver.find_elements(By.XPATH, "//a[.//span[text()='Upcoming']]")
-    # else:
-    validaEventos = driver.find_elements(By.XPATH, "//a[.//span[text()='Próximos']]")
+    estado = espera_estado(driver)
 
-    if(not(validaEventos)):
-        print("No se encontraron eventos para: ",url, flush=True)
-        # 🖼️ Captura de pantalla para depuración
-        # driver.save_screenshot(f"captura_{infoUrl['id']}.png")
+    if estado == "sin_eventos":
+        print("No hay eventos próximos para: ",url, flush=True)
         return {}
-    
+
+    if estado != "con_eventos":
+        motivos = {
+            "login": "Facebook pidió iniciar sesión",
+            "no_disponible": "el contenido no está disponible (privado, restringido o eliminado)",
+            "otro_idioma": "Facebook respondió en inglés y no en español",
+            "desconocido": "no se reconoció el contenido o no terminó de cargar"
+        }
+        raise PaginaNoAccesible(motivos[estado])
+
     #Se incializa variable para guardar informacion de los eventos
     infoPagina = {
         "id": infoUrl["id"],
@@ -77,7 +146,7 @@ def obtiene_informacion(driver,infoUrl):
     }
 
     # Extraer los enlaces a eventos
-    eventos = driver.find_elements(By.XPATH, '//a[contains(@href, "/events/") and not(contains(@href, "create"))]')
+    eventos = espera_enlaces(driver, '//a[contains(@href, "/events/") and not(contains(@href, "create"))]')
 
     # Eliminar duplicados
     enlaces = set()
@@ -89,10 +158,10 @@ def obtiene_informacion(driver,infoUrl):
     # Mostrar resultados
     print("________Eventos encontrados para",url,":_______", flush=True)
     for enlace in enlaces:
-        driver.get(enlace)
-        time.sleep(8)
-        
         try:
+            driver.get(enlace)
+            espera_evento(driver)
+
             try:
                 # Obtener título del evento (h1 suele ser el nombre del evento)
                 titulo = driver.find_element(By.XPATH, '//span[contains(@class, "html-span")]').text
@@ -289,23 +358,47 @@ infoPaginas=[]
 
 print("valor de prod",PROD)
 
+paginasConError=[]
+
 for infoUrl in urls:
-    #Se inicializa driver que controlara la navegacion 
-    driver = inicializa_driver()
-    infPagunaAux = obtiene_informacion(driver,infoUrl)
-    if(infPagunaAux):
-        infoPaginas.append(infPagunaAux)
-    #Se cierra driver
-    driver.quit()
-    gc.collect()
+    driver = None
+    try:
+        #Se inicializa driver que controlara la navegacion 
+        driver = inicializa_driver()
+        infPagunaAux = obtiene_informacion(driver,infoUrl)
+        if(infPagunaAux):
+            infoPaginas.append(infPagunaAux)
+    except Exception as e:
+        # Si una página falla se registra y se continúa con las demás
+        motivo = str(e) if isinstance(e, PaginaNoAccesible) else f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}"
+        print(f"⚠️ No se pudo revisar {infoUrl['url']}: {motivo}", flush=True)
+        paginasConError.append((infoUrl, motivo))
+    finally:
+        #Se cierra driver
+        if driver:
+            try:
+                driver.quit()
+            except Exception as e:
+                print(f"⚠️ Error al cerrar el navegador: {e}", flush=True)
+        gc.collect()
+    # Pausa entre páginas para no saturar a Facebook
     time.sleep(5)
 
+totalEventos = sum(len(pagina["eventos"]) for pagina in infoPaginas)
+
+print("________Resumen:_______", flush=True)
+print(f"Páginas revisadas: {len(urls)} | con error: {len(paginasConError)} | eventos: {totalEventos}", flush=True)
+for infoUrl, motivo in paginasConError:
+    print(f"  - id {infoUrl['id']}: {motivo}", flush=True)
 
 nombre_archivo = "info_paginas.json"
 
-try:
-    with open(nombre_archivo, "w") as archivo:
-        json.dump(infoPaginas, archivo, indent=4)
-    subir_archivo_a_s3(nombre_archivo,nombre_archivo)
-except Exception as e:
-    print(f"❌ Error al guardar archivo: {e}")
+if totalEventos == 0:
+    print("⚠️ No se obtuvo ningún evento: se conserva el archivo anterior y no se sube nada a S3", flush=True)
+else:
+    try:
+        with open(nombre_archivo, "w") as archivo:
+            json.dump(infoPaginas, archivo, indent=4)
+        subir_archivo_a_s3(nombre_archivo,nombre_archivo)
+    except Exception as e:
+        print(f"❌ Error al guardar archivo: {e}")
