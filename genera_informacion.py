@@ -13,6 +13,7 @@ import re
 import locale
 import tempfile
 import boto3
+import yaml
 import os
 import time
 import json
@@ -261,50 +262,28 @@ def traducir_fecha(fecha_str):
 
     return f"{dias[dia_en]}, {fecha_dt.day} de {meses[mes_en]} de {fecha_dt.year} a las {hora_es} hrs"
 
-# URLs de la páginas de eventos
-urls = [
-       {
-            "id":1,
-            "url":"https://www.facebook.com/profile.php?id=61586029916811&sk=events"
-        },
-        {
-            "id":2,
-            "url":"https://www.facebook.com/mauricio.diaz.984991/events"
-        },
-        {
-            "id":3,
-            "url":"https://www.facebook.com/Adondevamosabailarsociales/events/"
-        },
-        {
-            "id":4,
-            "url": "https://www.facebook.com/people/MasBachata/61550724543435/?sk=events"
-        },
-        {
-            "id":5,
-            "url":"https://www.facebook.com/people/Copacabana-Salsa-Bachata-Social/61553941332839/?sk=events"
-        },
-        {
-            "id":6,
-            "url":"https://www.facebook.com/PalladiumSalsaSocial/events"
-        },
-        {
-            "id":7,
-            "url":"https://www.facebook.com/SecretDanceMexico/events"  
-        },
-        {
-            "id":8,
-            "url":"https://www.facebook.com/people/Sensual-Sunset-BKS-Social/61560097226587/?sk=events"
-        },
-        {
-            "id":9,
-            "url":"https://www.facebook.com/TardeadaBachaSalsa/events"
-        },
-        {
-            "id":10,
-            "url":"https://www.facebook.com/SAIztacalco/events"
-        },
-     
-    ]
+# Archivo de configuración con el id y la URL de cada página
+ARCHIVO_PAGINAS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paginas.yaml")
+
+def carga_paginas(ruta):
+    with open(ruta, encoding="utf-8-sig") as archivo:
+        config = yaml.safe_load(archivo)
+
+    paginas = config.get("paginas") if isinstance(config, dict) else None
+    if not isinstance(paginas, list) or not paginas:
+        raise SystemExit(f"❌ No hay páginas configuradas en {ruta}")
+
+    ids = set()
+    for pagina in paginas:
+        if not isinstance(pagina, dict) or pagina.get("id") is None or not pagina.get("url"):
+            raise SystemExit(f"❌ Cada página necesita id y url, revisa: {pagina}")
+        if pagina["id"] in ids:
+            raise SystemExit(f"❌ El id {pagina['id']} está repetido en {ruta}")
+        ids.add(pagina["id"])
+
+    return paginas
+
+urls = carga_paginas(ARCHIVO_PAGINAS)
 
 infoPaginas=[]
 

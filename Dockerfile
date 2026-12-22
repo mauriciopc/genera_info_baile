@@ -16,7 +16,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copia el script
-COPY genera_informacion.py .
+COPY genera_informacion.py paginas.yaml ./
 
 # Ejecuta el script
 CMD ["python", "genera_informacion.py"]
